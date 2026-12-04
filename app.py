@@ -12,11 +12,11 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+from sqlalchemy import create_engine, text
 
 
 st.set_page_config(
     page_title="Dashboard bénéficiaires | E‑Voucher",
-    page_icon="📊",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -33,6 +33,10 @@ COLORS = {
     "white": "#FFFFFF",
 }
 PALETTE = [COLORS["green"], COLORS["orange"], "#4F86C6", COLORS["lime"], "#9B5DE5", "#00A6A6"]
+
+# Colonne de la base Neon qui identifie le projet (124, 138cha, ...)
+PROJECT_DB_COLUMN = "project_code"
+ALL_PROJECTS = "Tous les projets"
 
 st.markdown(
     f"""
@@ -68,9 +72,9 @@ st.markdown(
 # Chargement et préparation
 # ----------------------------
 def normalize_text(value: object) -> str:
-    text = "" if value is None else str(value)
-    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
-    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+    text_value = "" if value is None else str(value)
+    text_value = unicodedata.normalize("NFKD", text_value).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]+", " ", text_value.lower()).strip()
 
 
 def make_unique_columns(columns: Iterable[object]) -> list[str]:
@@ -102,6 +106,72 @@ def read_excel_path(path: str, modified_ns: int) -> pd.DataFrame:
     return frame
 
 
+# ----------------------------
+# Connexion Neon (PostgreSQL)
+# ----------------------------
+def get_secret(name: str, default: str = "") -> str:
+    """Lit un secret Streamlit (secrets.toml) ou une variable d'environnement."""
+    try:
+        if name in st.secrets:
+            return str(st.secrets[name])
+    except Exception:
+        pass
+    return os.getenv(name, default)
+
+
+def get_db_url() -> str:
+    url = get_secret("NEON_DATABASE_URL").strip()
+    if url.startswith("postgres://"):
+        url = "postgresql+psycopg2://" + url[len("postgres://"):]
+    elif url.startswith("postgresql://"):
+        url = "postgresql+psycopg2://" + url[len("postgresql://"):]
+    return url
+
+
+@st.cache_resource(show_spinner=False)
+def get_engine(url: str):
+    return create_engine(url, pool_pre_ping=True, pool_size=3, max_overflow=2)
+
+
+_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def quote_table(table: str) -> str:
+    """Valide et met entre guillemets un nom de table (schema.table accepté)."""
+    parts = [part.strip() for part in table.strip().split(".")]
+    if not parts or len(parts) > 2 or not all(_IDENT.match(part) for part in parts):
+        raise ValueError("Nom de table invalide : utilisez uniquement lettres, chiffres et _ (schema.table accepté).")
+    return ".".join(f'"{part}"' for part in parts)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def load_projects(url: str, table: str) -> list[str]:
+    query = text(
+        f'SELECT DISTINCT "{PROJECT_DB_COLUMN}"::text AS project FROM {quote_table(table)} '
+        f'WHERE "{PROJECT_DB_COLUMN}" IS NOT NULL ORDER BY 1'
+    )
+    with get_engine(url).connect() as connection:
+        rows = connection.execute(query).fetchall()
+    return [str(row[0]).strip() for row in rows if str(row[0]).strip()]
+
+
+@st.cache_data(ttl=600, show_spinner="Chargement depuis Neon…")
+def load_from_neon(url: str, table: str, project: str | None) -> pd.DataFrame:
+    """Lecture seule. Le filtre projet est appliqué côté base de données."""
+    table_sql = quote_table(table)
+    if project:
+        query = text(f'SELECT * FROM {table_sql} WHERE "{PROJECT_DB_COLUMN}"::text = :project')
+        params = {"project": project}
+    else:
+        query = text(f"SELECT * FROM {table_sql}")
+        params = {}
+    with get_engine(url).connect() as connection:
+        frame = pd.read_sql(query, connection, params=params)
+    frame.columns = make_unique_columns(frame.columns)
+    frame = frame.dropna(axis=0, how="all").dropna(axis=1, how="all").reset_index(drop=True)
+    return frame
+
+
 def resolve_column(frame: pd.DataFrame, candidates: list[str], contains: list[str] | None = None) -> str | None:
     normalized = {column: normalize_text(column) for column in frame.columns}
     candidate_norms = [normalize_text(item) for item in candidates]
@@ -118,17 +188,22 @@ def resolve_column(frame: pd.DataFrame, candidates: list[str], contains: list[st
 
 
 def build_schema(frame: pd.DataFrame) -> dict[str, str | None]:
+    """Reconnaît les colonnes du fichier Excel (KoBo) ET celles de la base Neon."""
     return {
-        "date": resolve_column(frame, ["Date de l'enregistrement", "today"]),
-        "start": resolve_column(frame, ["starttime"]),
-        "end": resolve_column(frame, ["endtime"]),
+        "date": resolve_column(frame, ["Date de l'enregistrement", "today", "registered_at", "started_at"]),
+        "start": resolve_column(frame, ["starttime", "started_at"]),
+        "end": resolve_column(frame, ["endtime", "ended_at"]),
         "submission": resolve_column(frame, ["_submission_time"]),
-        "region": resolve_column(frame, ["nom_region", "geo_level_1"]),
-        "district": resolve_column(frame, ["nom_district", "name_district", "geo_level_2"]),
-        "commune": resolve_column(frame, ["nom_commune", "name_commune", "geo_level_3"]),
-        "fokontany": resolve_column(frame, ["nom_fokontany_centre_PACTES", "geo_level_4"]),
-        "village": resolve_column(frame, ["Village", "geo_level_5"]),
-        "enumerator": resolve_column(frame, ["Nom de l’enquêteur", "Nom de l'enquêteur"]),
+        "project": resolve_column(frame, [PROJECT_DB_COLUMN, "project", "projet"]),
+        "region": resolve_column(frame, ["region_name", "nom_region", "geo_level_1", "geo_level1"]),
+        "district": resolve_column(frame, ["district_name", "nom_district", "name_district", "geo_level_2", "geo_level2", "district_name_alt"]),
+        "commune": resolve_column(frame, ["commune_name", "nom_commune", "name_commune", "geo_level_3", "geo_level3", "commune_name_alt"]),
+        "fokontany": resolve_column(frame, ["pactes_center_fkt", "nom_fokontany_centre_PACTES", "geo_level_4", "geo_level4", "pactes_satellite_fkt"]),
+        "village": resolve_column(frame, ["village_name", "Village", "geo_level_5", "geo_level5"]),
+        "enumerator": resolve_column(frame, ["enumerator_name", "Nom de l’enquêteur", "Nom de l'enquêteur"]),
+        "enumerator_org": resolve_column(frame, ["enumerator_org"]),
+        "device": resolve_column(frame, ["device_id"]),
+        "consent": resolve_column(frame, ["consent_given"]),
         "beneficiary_name": resolve_column(frame, ["beneficiary_name", "Nom et prénom(s) du bénéficiaire"]),
         "gender": resolve_column(frame, ["beneficiary_gender", "Sexe du bénéficiaire"]),
         "age": resolve_column(frame, ["beneficiary_age", "Age du bénéficiaire"]),
@@ -151,8 +226,9 @@ def build_schema(frame: pd.DataFrame) -> dict[str, str | None]:
         "copay": resolve_column(frame, ["copay_amount"]),
         "distribution": resolve_column(frame, ["distribution_point"]),
         "package": resolve_column(frame, ["package_name", "package_code"]),
-        "latitude": resolve_column(frame, ["_Coordonnées GPS_latitude"]),
-        "longitude": resolve_column(frame, ["_Coordonnées GPS_longitude"]),
+        "latitude": resolve_column(frame, ["gps_lat", "_Coordonnées GPS_latitude"]),
+        "longitude": resolve_column(frame, ["gps_lon", "_Coordonnées GPS_longitude"]),
+        "gps_accuracy": resolve_column(frame, ["gps_accuracy_m"]),
         "system_id": resolve_column(frame, ["system_id", "_uuid", "_id"]),
         "status": resolve_column(frame, ["_status", "_validation_status"]),
     }
@@ -163,6 +239,10 @@ def numeric(series: pd.Series) -> pd.Series:
 
 
 def smart_datetime(series: pd.Series) -> pd.Series:
+    # Colonnes déjà typées date/heure (cas de la base PostgreSQL)
+    if pd.api.types.is_datetime64_any_dtype(series):
+        converted = pd.to_datetime(series, errors="coerce", utc=True)
+        return converted.dt.tz_localize(None)
     numbers = pd.to_numeric(series, errors="coerce")
     output = pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns]")
     excel_mask = numbers.between(20_000, 80_000, inclusive="both")
@@ -175,9 +255,9 @@ def smart_datetime(series: pd.Series) -> pd.Series:
 def clean_label(value: object) -> str:
     if pd.isna(value):
         return "Non renseigné"
-    text = str(value).strip()
+    text_value = str(value).strip()
     aliases = {"male": "Homme", "female": "Femme", "m": "Homme", "f": "Femme"}
-    return aliases.get(text.lower(), text or "Non renseigné")
+    return aliases.get(text_value.lower(), text_value or "Non renseigné")
 
 
 def format_number(value: float | int) -> str:
@@ -191,15 +271,15 @@ def format_money(value: float | int) -> str:
 def mask_value(value: object, kind: str = "text") -> object:
     if pd.isna(value) or str(value).strip() == "":
         return value
-    text = str(value)
+    text_value = str(value)
     if kind == "name":
-        return re.sub(r"\b([^\W\d_])[^\W_]*", lambda match: match.group(1) + "***", text, flags=re.UNICODE)
-    digits = re.sub(r"\D", "", text)
+        return re.sub(r"\b([^\W\d_])[^\W_]*", lambda match: match.group(1) + "***", text_value, flags=re.UNICODE)
+    digits = re.sub(r"\D", "", text_value)
     if kind in {"phone", "id"}:
         return ("••••••" + digits[-4:]) if digits else "••••••"
     if kind == "url":
         return "[lien masqué]"
-    return text[:2] + "***" if len(text) > 2 else "***"
+    return text_value[:2] + "***" if len(text_value) > 2 else "***"
 
 
 def sensitive_columns(frame: pd.DataFrame, schema: dict[str, str | None]) -> dict[str, str]:
@@ -335,40 +415,76 @@ def apply_plot_style(fig: go.Figure, height: int = 360) -> go.Figure:
 # ----------------------------
 # Source de données
 # ----------------------------
-st.sidebar.markdown("## 📊 Pilotage bénéficiaires")
-st.sidebar.caption("E‑Voucher 124 EC · Tableau de bord Streamlit")
+st.sidebar.markdown("## Pilotage bénéficiaires")
+st.sidebar.caption("E‑Voucher · Tableau de bord Streamlit")
 
-uploaded = st.sidebar.file_uploader("Charger le fichier Excel", type=["xlsx", "xlsm"], help="Le fichier reste dans la session Streamlit.")
+DB_URL = get_db_url()
+source_options = (["Base Neon (PostgreSQL)"] if DB_URL else []) + ["Fichier Excel"]
+source_mode = st.sidebar.radio("Source des données", source_options)
+if not DB_URL:
+    st.sidebar.caption("Base Neon non configurée : ajoutez NEON_DATABASE_URL dans les secrets pour l'activer.")
+
+selected_project: str | None = None
 default_path = Path(os.getenv("DASHBOARD_DATA_PATH", "data/source.xlsx"))
 
 try:
-    if uploaded is not None:
-        df = read_excel_bytes(uploaded.getvalue())
-        source_label = uploaded.name
-    elif default_path.exists():
-        df = read_excel_path(str(default_path), default_path.stat().st_mtime_ns)
-        source_label = default_path.name
+    if source_mode == "Base Neon (PostgreSQL)":
+        db_table = st.sidebar.text_input(
+            "Table",
+            value=get_secret("NEON_TABLE", "public.beneficiaries"),
+            help="Nom de la table de la base Neon (schema.table accepté).",
+        )
+        projects = load_projects(DB_URL, db_table)
+        project_choice = st.sidebar.selectbox("Projet", [ALL_PROJECTS] + projects)
+        selected_project = None if project_choice == ALL_PROJECTS else project_choice
+        if st.sidebar.button("Actualiser les données"):
+            st.cache_data.clear()
+            st.rerun()
+        df = load_from_neon(DB_URL, db_table, selected_project)
+        source_label = f"Neon · {db_table}" + (f" · projet {selected_project}" if selected_project else "")
     else:
-        st.markdown(
-            """
-            <div class="hero"><h1>Dashboard bénéficiaires & qualité des données</h1>
-            <p>Chargez le classeur Excel dans la barre latérale pour ouvrir le tableau de bord.</p></div>
-            """,
-            unsafe_allow_html=True,
-        )
-        st.info("Aucune donnée n’est incluse dans le dépôt afin de protéger les informations personnelles. Utilisez le bouton « Charger le fichier Excel ».")
-        st.markdown(
-            """
-            **Le dashboard comprend :** vue d’ensemble, filtres géographiques, analyses bénéficiaires et ménages,
-            suivi E‑Voucher, explorateur de données, dictionnaire et contrôle de qualité exportable.
-            """
-        )
-        st.stop()
+        uploaded = st.sidebar.file_uploader("Charger le fichier Excel", type=["xlsx", "xlsm"], help="Le fichier reste dans la session Streamlit.")
+        if uploaded is not None:
+            df = read_excel_bytes(uploaded.getvalue())
+            source_label = uploaded.name
+        elif default_path.exists():
+            df = read_excel_path(str(default_path), default_path.stat().st_mtime_ns)
+            source_label = default_path.name
+        else:
+            st.markdown(
+                """
+                <div class="hero"><h1>Dashboard bénéficiaires & qualité des données</h1>
+                <p>Chargez le classeur Excel dans la barre latérale, ou connectez la base Neon, pour ouvrir le tableau de bord.</p></div>
+                """,
+                unsafe_allow_html=True,
+            )
+            st.info("Aucune donnée n’est incluse dans le dépôt afin de protéger les informations personnelles. Utilisez le bouton « Charger le fichier Excel » ou configurez la base Neon.")
+            st.markdown(
+                """
+                **Le dashboard comprend :** vue d’ensemble, filtres géographiques, analyses bénéficiaires et ménages,
+                suivi E‑Voucher, explorateur de données, dictionnaire et contrôle de qualité exportable.
+                """
+            )
+            st.stop()
 except Exception as exc:
-    st.error(f"Impossible de lire le classeur : {exc}")
+    st.error(f"Impossible de charger les données : {type(exc).__name__} — {exc}")
+    st.stop()
+
+if df.empty:
+    st.warning("Aucune ligne trouvée pour cette sélection.")
     st.stop()
 
 schema = build_schema(df)
+
+# Filtre projet pour la source Excel (pour Neon, il est déjà appliqué dans la requête SQL)
+if source_mode == "Fichier Excel" and schema.get("project"):
+    excel_projects = sorted(df[schema["project"]].dropna().astype(str).str.strip().replace("", np.nan).dropna().unique().tolist())
+    if len(excel_projects) > 1:
+        project_choice = st.sidebar.selectbox("Projet", [ALL_PROJECTS] + excel_projects)
+        if project_choice != ALL_PROJECTS:
+            df = df[df[schema["project"]].astype(str).str.strip() == project_choice].reset_index(drop=True)
+            selected_project = project_choice
+
 working = df.copy()
 if schema["date"]:
     working["__date__"] = smart_datetime(working[schema["date"]])
@@ -403,10 +519,11 @@ for key, label in [("region", "Région"), ("district", "District"), ("commune", 
 
 st.sidebar.caption(f"Résultat filtré : {format_number(len(filtered))} / {format_number(len(working))} lignes")
 
+project_badge = f"Projet {selected_project}" if selected_project else "Tous les projets"
 st.markdown(
-    """
+    f"""
     <div class="hero">
-      <div class="section-kicker" style="color:#D9F4E8">Pilotage opérationnel</div>
+      <div class="section-kicker" style="color:#D9F4E8">Pilotage opérationnel · {project_badge}</div>
       <h1>Dashboard des bénéficiaires</h1>
       <p>Enregistrement, profil des ménages, E‑Voucher et qualité des données — avec filtres interactifs et exports.</p>
     </div>
@@ -495,7 +612,7 @@ elif navigation == "Données":
     st.markdown('<div class="section-kicker">Exploration</div>', unsafe_allow_html=True)
     st.subheader("Données filtrées")
     show_sensitive = st.toggle("Afficher les informations personnelles", value=False, help="Désactivé par défaut : noms, téléphones, identifiants, photos et liens sont masqués.")
-    safe_defaults = [schema.get(key) for key in ["date", "region", "district", "commune", "fokontany", "beneficiary_id", "beneficiary_name", "gender", "age", "hh_size", "season", "subsidy"]]
+    safe_defaults = [schema.get(key) for key in ["project", "date", "region", "district", "commune", "fokontany", "beneficiary_id", "beneficiary_name", "gender", "age", "hh_size", "season", "subsidy"]]
     safe_defaults = [item for item in safe_defaults if item in filtered.columns][:12]
     selected_columns = st.multiselect("Colonnes à afficher", filtered.drop(columns=["__date__"], errors="ignore").columns.tolist(), default=safe_defaults)
     search = st.text_input("Recherche plein texte", placeholder="Nom, identifiant, localité…")
@@ -512,7 +629,7 @@ elif navigation == "Données":
     st.caption(f"{format_number(len(display))} ligne(s) après recherche · {format_number(len(display.columns))} colonne(s)")
     st.dataframe(display.head(page_size), use_container_width=True, hide_index=True, height=520)
     csv = display.to_csv(index=False).encode("utf-8-sig")
-    st.download_button("⬇️ Télécharger la sélection en CSV", csv, "donnees_filtrees.csv", "text/csv")
+    st.download_button("Télécharger la sélection en CSV", csv, "donnees_filtrees.csv", "text/csv")
     if not show_sensitive:
         st.caption("Export anonymisé : les champs personnels et les URL de photos sont masqués.")
 
@@ -567,7 +684,7 @@ elif navigation == "Qualité des données":
             st.dataframe(issue_summary, use_container_width=True, hide_index=True)
         with right:
             st.dataframe(issues, use_container_width=True, hide_index=True, height=320)
-        st.download_button("⬇️ Télécharger le rapport d’anomalies", issues.to_csv(index=False).encode("utf-8-sig"), "rapport_anomalies.csv", "text/csv")
+        st.download_button("Télécharger le rapport d’anomalies", issues.to_csv(index=False).encode("utf-8-sig"), "rapport_anomalies.csv", "text/csv")
 
     st.markdown("#### Profil par champ")
     st.dataframe(
@@ -577,7 +694,7 @@ elif navigation == "Qualité des données":
         height=520,
         column_config={"Complétude (%)": st.column_config.ProgressColumn("Complétude (%)", min_value=0, max_value=100, format="%.1f %%")},
     )
-    st.download_button("⬇️ Télécharger le profil des champs", profile.to_csv(index=False).encode("utf-8-sig"), "profil_qualite.csv", "text/csv")
+    st.download_button("Télécharger le profil des champs", profile.to_csv(index=False).encode("utf-8-sig"), "profil_qualite.csv", "text/csv")
     st.caption("Règles intégrées : champs critiques manquants, identifiants dupliqués, âge hors 0–120 ans, téléphone de longueur invalide, taille de ménage incohérente, chronologie invalide et montant négatif.")
 
 elif navigation == "Bénéficiaires":
@@ -699,7 +816,7 @@ elif navigation == "Dictionnaire":
         height=650,
         column_config={"Complétude (%)": st.column_config.ProgressColumn("Complétude (%)", min_value=0, max_value=100, format="%.1f %%")},
     )
-    st.download_button("⬇️ Télécharger le dictionnaire", profile.to_csv(index=False).encode("utf-8-sig"), "dictionnaire_donnees.csv", "text/csv")
+    st.download_button("Télécharger le dictionnaire", profile.to_csv(index=False).encode("utf-8-sig"), "dictionnaire_donnees.csv", "text/csv")
 
 st.markdown("---")
 st.caption("Dashboard Streamlit · Les informations personnelles sont masquées par défaut. Les indicateurs et contrôles s’adaptent automatiquement aux colonnes disponibles.")
