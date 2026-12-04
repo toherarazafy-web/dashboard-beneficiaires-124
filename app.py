@@ -119,13 +119,35 @@ def get_secret(name: str, default: str = "") -> str:
     return os.getenv(name, default)
 
 
-def get_db_url() -> str:
-    url = get_secret("NEON_DATABASE_URL").strip()
+def normalize_db_url(url: str) -> str:
+    url = str(url).strip()
     if url.startswith("postgres://"):
         url = "postgresql+psycopg2://" + url[len("postgres://"):]
     elif url.startswith("postgresql://"):
         url = "postgresql+psycopg2://" + url[len("postgresql://"):]
     return url
+
+
+def get_db_url() -> str:
+    """URL unique (ancien mode) : NEON_DATABASE_URL."""
+    return normalize_db_url(get_secret("NEON_DATABASE_URL"))
+
+
+def get_db_sources() -> dict[str, str]:
+    """Une base par projet : DB_BENEF124 -> '124', DB_BENEF138CHA -> '138cha'."""
+    prefix = "DB_BENEF"
+    names: set[str] = set(os.environ.keys())
+    try:
+        names |= set(st.secrets.keys())
+    except Exception:
+        pass
+    sources: dict[str, str] = {}
+    for name in sorted(names):
+        if name.upper().startswith(prefix) and len(name) > len(prefix):
+            url = normalize_db_url(get_secret(name))
+            if url.startswith("postgresql"):
+                sources[name[len(prefix):].lower()] = url
+    return sources
 
 
 @st.cache_resource(show_spinner=False)
@@ -194,7 +216,7 @@ def build_schema(frame: pd.DataFrame) -> dict[str, str | None]:
         "start": resolve_column(frame, ["starttime", "started_at"]),
         "end": resolve_column(frame, ["endtime", "ended_at"]),
         "submission": resolve_column(frame, ["_submission_time"]),
-        "project": resolve_column(frame, [PROJECT_DB_COLUMN, "project", "projet"]),
+        "project": resolve_column(frame, ["projet_source", PROJECT_DB_COLUMN, "project", "projet"]),
         "region": resolve_column(frame, ["region_name", "nom_region", "geo_level_1", "geo_level1"]),
         "district": resolve_column(frame, ["district_name", "nom_district", "name_district", "geo_level_2", "geo_level2", "district_name_alt"]),
         "commune": resolve_column(frame, ["commune_name", "nom_commune", "name_commune", "geo_level_3", "geo_level3", "commune_name_alt"]),
@@ -418,11 +440,13 @@ def apply_plot_style(fig: go.Figure, height: int = 360) -> go.Figure:
 st.sidebar.markdown("## Pilotage bénéficiaires")
 st.sidebar.caption("E‑Voucher · Tableau de bord Streamlit")
 
+DB_SOURCES = get_db_sources()
 DB_URL = get_db_url()
-source_options = (["Base Neon (PostgreSQL)"] if DB_URL else []) + ["Fichier Excel"]
+db_available = bool(DB_SOURCES or DB_URL)
+source_options = (["Base Neon (PostgreSQL)"] if db_available else []) + ["Fichier Excel"]
 source_mode = st.sidebar.radio("Source des données", source_options)
-if not DB_URL:
-    st.sidebar.caption("Base Neon non configurée : ajoutez NEON_DATABASE_URL dans les secrets pour l'activer.")
+if not db_available:
+    st.sidebar.caption("Base Neon non configurée : ajoutez DB_BENEF124 et DB_BENEF138CHA (ou NEON_DATABASE_URL) dans les secrets.")
 
 selected_project: str | None = None
 default_path = Path(os.getenv("DASHBOARD_DATA_PATH", "data/source.xlsx"))
@@ -430,18 +454,41 @@ default_path = Path(os.getenv("DASHBOARD_DATA_PATH", "data/source.xlsx"))
 try:
     if source_mode == "Base Neon (PostgreSQL)":
         db_table = st.sidebar.text_input(
-            "Table",
+            "Table par défaut",
             value=get_secret("NEON_TABLE", "public.beneficiaries"),
-            help="Nom de la table de la base Neon (schema.table accepté).",
+            help="Utilisée pour tout projet sans secret TABLE_BENEF<projet> (ex. TABLE_BENEF124). schema.table accepté.",
         )
-        projects = load_projects(DB_URL, db_table)
-        project_choice = st.sidebar.selectbox("Projet", [ALL_PROJECTS] + projects)
-        selected_project = None if project_choice == ALL_PROJECTS else project_choice
         if st.sidebar.button("Actualiser les données"):
             st.cache_data.clear()
             st.rerun()
-        df = load_from_neon(DB_URL, db_table, selected_project)
-        source_label = f"Neon · {db_table}" + (f" · projet {selected_project}" if selected_project else "")
+        if DB_SOURCES:
+            # Une base par projet : le choix du projet choisit la base
+            project_choice = st.sidebar.selectbox("Projet", [ALL_PROJECTS] + list(DB_SOURCES))
+            selected_project = None if project_choice == ALL_PROJECTS else project_choice
+            targets = {selected_project: DB_SOURCES[selected_project]} if selected_project else DB_SOURCES
+            frames: list[pd.DataFrame] = []
+            tables_used: list[str] = []
+            for label, url in targets.items():
+                # Table propre au projet (TABLE_BENEF124, TABLE_BENEF138CHA) sinon table par défaut
+                project_table = get_secret(f"TABLE_BENEF{label.upper()}", "").strip() or db_table
+                try:
+                    part = load_from_neon(url, project_table, None)
+                    frames.append(part.assign(projet_source=label))
+                    tables_used.append(project_table)
+                except Exception as part_exc:
+                    detail = " ".join(str(part_exc).split())[:400]
+                    st.sidebar.warning(f"Projet {label} (table {project_table}) indisponible : {type(part_exc).__name__} — {detail}")
+            if not frames:
+                raise RuntimeError("Aucune base de projet n'a pu être lue.")
+            df = pd.concat(frames, ignore_index=True, sort=False)
+        else:
+            # Ancien mode : une seule base avec une colonne project_code
+            projects = load_projects(DB_URL, db_table)
+            project_choice = st.sidebar.selectbox("Projet", [ALL_PROJECTS] + projects)
+            selected_project = None if project_choice == ALL_PROJECTS else project_choice
+            df = load_from_neon(DB_URL, db_table, selected_project)
+        shown_tables = ", ".join(sorted(set(tables_used))) if DB_SOURCES else db_table
+        source_label = f"Neon · {shown_tables}" + (f" · projet {selected_project}" if selected_project else " · tous les projets")
     else:
         uploaded = st.sidebar.file_uploader("Charger le fichier Excel", type=["xlsx", "xlsm"], help="Le fichier reste dans la session Streamlit.")
         if uploaded is not None:
